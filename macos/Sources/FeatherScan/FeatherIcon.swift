@@ -6,29 +6,33 @@ import QuartzCore
 enum FeatherIcon {
     static let size = NSSize(width: 18, height: 18)
 
-    /// Resting feather. `dimmed` is used while offline.
-    static func still(dimmed: Bool = false) -> NSImage {
-        dimmed ? stillDimmed : stillNormal
+    /// Resting feather. `dimmed` is used while offline; `warning` adds a dot
+    /// when a document needs attention.
+    static func still(dimmed: Bool = false, warning: Bool = false) -> NSImage {
+        if warning { return dimmed ? warningDimmed : warningNormal }
+        return dimmed ? stillDimmed : stillNormal
     }
 
     private static let stillNormal = image { _ in 1 }
     private static let stillDimmed = image { _ in 0.4 }
+    private static let warningNormal = image(warning: true) { _ in 1 }
+    private static let warningDimmed = image(warning: true) { _ in 0.4 }
 
     /// Renders the feather once into 1x and 2x bitmaps, which are cheap to show
     /// (a drawing-handler image would re-render every time the menu bar draws it).
     /// `opacity(y)` sets the opacity along the feather (y = 0 at the quill, 1 at the tip).
-    private static func image(opacity: (Double) -> Double) -> NSImage {
+    private static func image(warning: Bool = false, opacity: (Double) -> Double) -> NSImage {
         let img = NSImage(size: size)
         for scale in [1, 2] {
             let px = Int(size.width) * scale
             let rep = NSBitmapImageRep(
                 bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px, bitsPerSample: 8, samplesPerPixel: 4,
                 hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
-            rep.size = size
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
             let ctx = NSGraphicsContext.current!.cgContext
             ctx.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+            ctx.saveGState()
             ctx.translateBy(x: size.width / 2, y: size.height / 2)
             // The quill leans to the right, like a pen.
             ctx.rotate(by: tilt)
@@ -51,11 +55,23 @@ enum FeatherIcon {
                                        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
             }
             ctx.endTransparencyLayer()
+            ctx.restoreGState()
+            if warning {
+                // Bottom right, clear of the quill, with a gap around it.
+                let dot = CGRect(x: 12, y: 1, width: 5, height: 5)
+                ctx.setBlendMode(.clear)
+                ctx.fillEllipse(in: dot.insetBy(dx: -1.5, dy: -1.5))
+                ctx.setBlendMode(.normal)
+                ctx.setFillColor(NSColor.black.cgColor)
+                ctx.fillEllipse(in: dot)
+            }
             NSGraphicsContext.restoreGraphicsState()
+            // Set after drawing: a context made for a 2x bitmap would scale by 2 itself.
+            rep.size = size
             img.addRepresentation(rep)
         }
         img.isTemplate = true
-        img.accessibilityDescription = "Feather Scan"
+        img.accessibilityDescription = warning ? "Feather Scan, a scan needs attention" : "Feather Scan"
         return img
     }
 

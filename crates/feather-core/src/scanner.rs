@@ -156,15 +156,30 @@ impl<'a> Scanner<'a> {
                 return Err(sense.to_error("feed"));
             }
             let front = read_image(ch, false, image_no)?;
-            let back = read_image(ch, true, image_no.wrapping_add(1))?;
-            let info = read_info(ch, image_no.wrapping_add(1))?;
+            // If the rest of this sheet fails, still hand over what arrived.
+            let back = read_image(ch, true, image_no.wrapping_add(1));
+            let info = match &back {
+                Ok(_) => read_info(ch, image_no.wrapping_add(1)),
+                Err(_) => Ok(ImageInfo::default()),
+            };
             image_no = image_no.wrapping_add(2);
             sheets += 1;
+            let (back, back_error) = match back {
+                Ok(b) => (Some(b), None),
+                Err(e) => (None, Some(e)),
+            };
+            let (info, info_error) = match info {
+                Ok(i) => (i, None),
+                Err(e) => (ImageInfo::default(), Some(e)),
+            };
             on_sheet(Sheet {
                 front,
-                back: settings.duplex.then_some(back),
+                back: back.filter(|_| settings.duplex),
                 info,
             });
+            if let Some(e) = back_error.or(info_error) {
+                return Err(e);
+            }
         }
     }
 }

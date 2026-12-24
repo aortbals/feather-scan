@@ -78,7 +78,7 @@ impl Default for LlmConfig {
             enabled: true,
             base_url: "https://api.openai.com/v1".into(),
             api_key: None,
-            model: "gpt-5.6-luna".into(),
+            model: "gpt-6-luna".into(),
         }
     }
 }

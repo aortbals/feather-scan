@@ -7,13 +7,16 @@ pub mod enhance;
 pub mod error;
 pub mod eventlog;
 pub mod ffi;
+pub mod helper;
 pub mod imaging;
 pub mod net;
 pub mod ocr;
 pub mod pairing;
 pub mod pdf;
 pub mod pipeline;
+pub mod reprocess;
 pub mod scanner;
+pub mod store;
 pub mod time;
 pub mod title;
 

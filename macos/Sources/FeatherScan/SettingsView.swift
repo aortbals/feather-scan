@@ -92,12 +92,52 @@ private struct TitleSettings: View {
     @State private var model_ = ""
     @State private var apiKey = ""
 
+    /// Which service the list of models comes from.
+    private struct Source: Equatable {
+        var baseURL: String
+        var apiKey: String
+        var attempt = 0
+    }
+
+    @State private var source: Source?
+    @State private var models: [String] = []
+    @State private var loading = false
+    @State private var loadError: String?
+    @State private var custom = false
+    @FocusState private var editingURL: Bool
+
+    private static let openAI = "https://api.openai.com/v1"
+    private static let defaultModel = CoreBridge.defaultConfig().llm.model
+    private static let customTag = "custom model"
+
     var body: some View {
         Form {
             Toggle("Name scans with an LLM", isOn: $enabled)
-            TextField("API base URL", text: $baseURL, prompt: Text("https://api.openai.com/v1"))
+            TextField("API base URL", text: $baseURL, prompt: Text(Self.openAI))
+                .focused($editingURL)
             SecureField("API key", text: $apiKey, prompt: Text("sk-…"))
-            TextField("Model", text: $model_)
+            Picker("Model", selection: modelBinding) {
+                ForEach(choices, id: \.self) { id in
+                    Text(label(id)).tag(id)
+                }
+                Divider()
+                Text("Custom…").tag(Self.customTag)
+            }
+            if custom {
+                TextField("Custom model", text: $model_, prompt: Text(Self.defaultModel))
+            }
+            if loading || loadError != nil {
+                HStack {
+                    Text(loadError.map { "Couldn't list models: \($0)" } ?? "Loading models…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                    Spacer()
+                    if !loading {
+                        Button("Try Again") { loadModels(again: true) }.controlSize(.small)
+                    }
+                }
+            }
             Text("Any OpenAI-compatible endpoint works. Recognized text from each scan is sent to it. The key is stored in your Keychain.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -112,16 +152,82 @@ private struct TitleSettings: View {
             baseURL = model.config.llm.baseUrl
             model_ = model.config.llm.model
             apiKey = Keychain.apiKey() ?? ""
+            custom = false
         }
+        // Once the key has been pasted or typed. The address waits until its field
+        // is left, so the key never goes to a half-typed one.
+        .task(id: apiKey) {
+            try? await Task.sleep(for: .milliseconds(700))
+            if !Task.isCancelled { loadModels() }
+        }
+        .onChange(of: editingURL) { _, editing in if !editing { loadModels() } }
+        .onChange(of: enabled) { loadModels() }
+        .task(id: source) { await fetchModels() }
+    }
+
+    /// The service's models, with the default first and the current one always there.
+    private var choices: [String] {
+        var ids = models
+        if let i = ids.firstIndex(of: Self.defaultModel) {
+            ids.insert(ids.remove(at: i), at: 0)
+        }
+        if !custom, !model_.isEmpty, !ids.contains(model_) { ids.insert(model_, at: 0) }
+        return ids
+    }
+
+    private func label(_ id: String) -> String {
+        if !models.isEmpty, !models.contains(id) { return "\(id) (not listed by this service)" }
+        return id == Self.defaultModel ? "\(id) (recommended)" : id
+    }
+
+    private var modelBinding: Binding<String> {
+        Binding(get: { custom ? Self.customTag : model_ }, set: { v in
+            custom = v == Self.customTag
+            if !custom { model_ = v }
+        })
+    }
+
+    private var trimmedURL: String {
+        let url = baseURL.trimmingCharacters(in: .whitespaces)
+        return url.isEmpty ? Self.openAI : url
+    }
+
+    private var trimmedKey: String { apiKey.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func loadModels(again: Bool = false) {
+        guard !editingURL else { return }
+        // OpenAI needs a key; a local server may not.
+        guard enabled, !trimmedKey.isEmpty || !trimmedURL.contains("api.openai.com") else {
+            source = nil
+            return
+        }
+        source = Source(baseURL: trimmedURL, apiKey: trimmedKey, attempt: (source?.attempt ?? 0) + (again ? 1 : 0))
+    }
+
+    private func fetchModels() async {
+        models = []
+        loadError = nil
+        loading = source != nil
+        guard let source else { return }
+        let llm = CoreConfig.LLM(enabled: true, baseUrl: source.baseURL, apiKey: source.apiKey, model: "")
+        let list = await Task.detached { CoreBridge.models(llm) }.value
+        // The key or address changed meanwhile; another request is on its way.
+        guard !Task.isCancelled else { return }
+        loading = false
+        models = list.models ?? []
+        loadError = list.error
     }
 
     private func save() {
+        editingURL = false
         var c = model.config
         c.llm.enabled = enabled
-        c.llm.baseUrl = baseURL.trimmingCharacters(in: .whitespaces).isEmpty
-            ? "https://api.openai.com/v1" : baseURL.trimmingCharacters(in: .whitespaces)
-        c.llm.model = model_.trimmingCharacters(in: .whitespaces)
-        model.apply(c, apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines))
+        c.llm.baseUrl = trimmedURL
+        let name = model_.trimmingCharacters(in: .whitespaces)
+        c.llm.model = name.isEmpty ? Self.defaultModel : name
+        model_ = c.llm.model
+        custom = false
+        model.apply(c, apiKey: trimmedKey)
     }
 }
 

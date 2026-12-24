@@ -19,7 +19,9 @@ use crate::proto::control::{self, Control, INTENT_CONNECT};
 use crate::proto::discovery::{self, ScannerInfo};
 use crate::proto::scsi::{HwStatus, ScsiChannel};
 use crate::proto::wire::{DISCOVERY_PORT, NOTIFY_PORT};
+use crate::reprocess::{self, Target};
 use crate::scanner::{ScanSettings, Scanner};
+use crate::store::{Attention, Issue, Store};
 
 const POLL: Duration = Duration::from_millis(250);
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(10);
@@ -48,13 +50,24 @@ pub enum Event {
         title: String,
         pages: usize,
         removed_blank: usize,
-        title_error: Option<String>,
+        /// What went wrong, if anything; the PDF was saved regardless.
+        issues: Vec<Issue>,
+        /// The PDF this one took the place of, when reprocessing.
+        replaced: Option<String>,
         timings: crate::pipeline::Timings,
         /// From the Scan press to the last sheet received.
         scan_ms: u64,
     },
     Error {
         message: String,
+    },
+    /// A scan or a reprocessed document ended without a new PDF.
+    SaveFailed {
+        message: String,
+    },
+    /// Every document that has problems, sent whenever the list may have changed.
+    Attention {
+        items: Vec<Attention>,
     },
     /// Identity adopted from the scanner or made by pairing; the app should persist it.
     Identity {
@@ -91,20 +104,139 @@ enum Cmd {
 pub struct Engine {
     tx: Sender<Cmd>,
     thread: Option<JoinHandle<()>>,
+    sink: EventSink,
+    cfg: Mutex<Config>,
+    workers: Workers,
+}
+
+/// Threads making PDFs; `stop` waits for them.
+#[derive(Clone, Default)]
+struct Workers(Arc<Mutex<Vec<JoinHandle<()>>>>);
+
+impl Workers {
+    fn spawn(&self, f: impl FnOnce() + Send + 'static) {
+        let mut w = self.0.lock().unwrap();
+        w.retain(|h| !h.is_finished());
+        w.push(std::thread::spawn(f));
+    }
+
+    fn join(&self) {
+        // Not held while waiting: a running job may add another.
+        while let Some(h) = { self.0.lock().unwrap().pop() } {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Reports the end of a job and the new list of problem documents.
+fn report(
+    sink: &EventSink,
+    result: std::result::Result<pipeline::Saved, pipeline::Failure>,
+    scan_ms: u64,
+) {
+    match result {
+        Ok(s) => sink(Event::Saved {
+            path: s.path.display().to_string(),
+            title: s.title,
+            pages: s.pages,
+            removed_blank: s.removed_blank,
+            issues: s.issues,
+            replaced: s.replaced.map(|p| p.display().to_string()),
+            timings: s.timings,
+            scan_ms,
+        }),
+        Err(f) => sink(Event::SaveFailed {
+            message: match f.originals {
+                Some(_) => format!(
+                    "No PDF was saved: {} The scanned pages are safe on this Mac; reprocess them from the menu.",
+                    sentence(&f.error.to_string())
+                ),
+                None => format!(
+                    "No PDF was saved, and the pages were not kept. Don't discard the paper. {}",
+                    sentence(&f.error.to_string())
+                ),
+            },
+        }),
+    }
+    emit_attention(sink);
+}
+
+fn sentence(s: &str) -> String {
+    format!("{}.", s.trim_end_matches('.'))
+}
+
+fn emit_attention(sink: &EventSink) {
+    if let Some(store) = Store::default_location() {
+        sink(Event::Attention {
+            items: store.attention(),
+        });
+    }
+}
+
+fn run_reprocess(sink: &EventSink, cfg: Config, target: &Target) {
+    sink(Event::Processing { images: 0 });
+    let engine = crate::ocr::default_engine();
+    match reprocess::run(Store::default_location(), target, cfg, engine) {
+        Ok(s) => report(sink, Ok(s), 0),
+        Err(e) => {
+            sink(Event::SaveFailed {
+                message: format!("Couldn't reprocess {target}: {}", sentence(&e.to_string())),
+            });
+            emit_attention(sink);
+        }
+    }
 }
 
 impl Engine {
     pub fn start(cfg: Config, sink: EventSink) -> Engine {
         let sink = crate::eventlog::wrap(sink);
         let (tx, rx) = mpsc::channel();
+        let workers = Workers::default();
+        let session = Session::new(cfg.clone(), sink.clone(), rx, workers.clone());
         let thread = std::thread::Builder::new()
             .name("feather-session".into())
-            .spawn(move || Session::new(cfg, sink, rx).run())
+            .spawn(move || session.run())
             .expect("spawn session thread");
         Engine {
             tx,
             thread: Some(thread),
+            sink,
+            cfg: Mutex::new(cfg),
+            workers,
         }
+    }
+
+    /// Finishes scans cut off by a quit or crash, removes old originals and
+    /// lists documents with problems. Call once at startup.
+    pub fn recover(&self) {
+        let (sink, cfg) = (self.sink.clone(), self.cfg.lock().unwrap().clone());
+        self.workers.spawn(move || {
+            let Some(store) = Store::default_location() else {
+                return;
+            };
+            store.purge();
+            emit_attention(&sink);
+            for id in store.interrupted() {
+                run_reprocess(&sink, cfg.clone(), &Target::Scan(id));
+            }
+        });
+    }
+
+    /// Runs clean-up, text recognition and naming again for a stored scan or a PDF.
+    pub fn reprocess(&self, target: Target) {
+        let (sink, cfg) = (self.sink.clone(), self.cfg.lock().unwrap().clone());
+        self.workers
+            .spawn(move || run_reprocess(&sink, cfg, &target));
+    }
+
+    /// Takes a stored scan off the list of documents with problems.
+    pub fn dismiss(&self, id: &str) {
+        if let Some(Err(e)) = Store::default_location().map(|s| s.dismiss(id)) {
+            (self.sink)(Event::Error {
+                message: e.to_string(),
+            });
+        }
+        emit_attention(&self.sink);
     }
 
     pub fn scan_now(&self) {
@@ -118,6 +250,7 @@ impl Engine {
     }
 
     pub fn set_config(&self, cfg: Config) {
+        *self.cfg.lock().unwrap() = cfg.clone();
         let _ = self.tx.send(Cmd::Config(Box::new(cfg)));
     }
 
@@ -126,6 +259,7 @@ impl Engine {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        self.workers.join();
     }
 }
 
@@ -149,7 +283,7 @@ struct Session {
     sink: EventSink,
     rx: Receiver<Cmd>,
     /// PDF jobs run here so the scanner is free for the next batch.
-    workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    workers: Workers,
     /// Set when a command ends `connect` early (`Error::Interrupted`).
     interrupt: Option<Flow>,
     /// UDP 53220: the scanner broadcasts "computer X was picked on the panel" here.
@@ -172,12 +306,12 @@ enum Flow {
 }
 
 impl Session {
-    fn new(cfg: Config, sink: EventSink, rx: Receiver<Cmd>) -> Self {
+    fn new(cfg: Config, sink: EventSink, rx: Receiver<Cmd>, workers: Workers) -> Self {
         Self {
             cfg,
             sink,
             rx,
-            workers: Arc::new(Mutex::new(Vec::new())),
+            workers,
             interrupt: None,
             select_notices: None,
             handshake_due: false,
@@ -248,9 +382,7 @@ impl Session {
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
-        for h in self.workers.lock().unwrap().drain(..) {
-            let _ = h.join();
-        }
+        self.workers.join();
         self.status(State::Stopped, "Stopped", None);
     }
 
@@ -680,7 +812,11 @@ impl Session {
         });
         self.status(State::Scanning, "Scanning…", Some(&c.info));
         // Pages are cleaned up and recognized while the next sheets feed.
-        let mut batch = pipeline::Batch::new(self.cfg.clone(), crate::ocr::default_engine());
+        let mut batch = pipeline::Batch::new(
+            self.cfg.clone(),
+            crate::ocr::default_engine(),
+            Store::default_location(),
+        );
         let mut images = 0usize;
         let mut sheets = 0;
         let sink = self.sink.clone();
@@ -715,9 +851,13 @@ impl Session {
             Err(Error::NoPaper) => self.emit(Event::Error {
                 message: "No paper in the feeder".into(),
             }),
-            Err(e) => self.emit(Event::Error {
+            Err(e) if batch.is_empty() => self.emit(Event::Error {
                 message: format!("Scan failed: {e}"),
             }),
+            // Reported with the saved document, which has the pages up to here.
+            Err(e) => batch.scan_stopped(format!(
+                "The scan stopped at sheet {sheets}: {e}. Later pages, and the back of that sheet, may be missing"
+            )),
             Ok(_) => {}
         }
         if !batch.is_empty() {
@@ -735,26 +875,10 @@ impl Session {
 
     fn spawn_pipeline(&self, batch: pipeline::Batch, images: usize, scan_ms: u64) {
         let sink = self.sink.clone();
-        let handle = std::thread::spawn(move || {
+        self.workers.spawn(move || {
             sink(Event::Processing { images });
-            match batch.finish() {
-                Ok(s) => sink(Event::Saved {
-                    path: s.path.display().to_string(),
-                    title: s.title,
-                    pages: s.pages,
-                    removed_blank: s.removed_blank,
-                    title_error: s.title_error,
-                    timings: s.timings,
-                    scan_ms,
-                }),
-                Err(e) => sink(Event::Error {
-                    message: format!("Couldn't save the PDF: {e}"),
-                }),
-            }
+            report(&sink, batch.finish(), scan_ms);
         });
-        let mut w = self.workers.lock().unwrap();
-        w.retain(|h| !h.is_finished());
-        w.push(handle);
     }
 }
 

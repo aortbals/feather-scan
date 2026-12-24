@@ -48,10 +48,23 @@ struct CoreConfig: Codable, Equatable {
     /// Saved settings, or the core's defaults on first run. The API key lives in the Keychain.
     static func load() -> CoreConfig {
         if let data = UserDefaults.standard.data(forKey: defaultsKey),
-           let cfg = try? decoder.decode(CoreConfig.self, from: data) {
+           var cfg = try? decoder.decode(CoreConfig.self, from: data) {
+            cfg.moveToNewDefaultModel()
             return cfg
         }
         return CoreBridge.defaultConfig()
+    }
+
+    /// Settings keep the model that was the default when they were saved. Moves
+    /// those on once, so picking the older model afterwards sticks.
+    private mutating func moveToNewDefaultModel() {
+        let done = "movedToGPT6Luna"
+        guard !UserDefaults.standard.bool(forKey: done) else { return }
+        UserDefaults.standard.set(true, forKey: done)
+        if llm.model == "gpt-5.6-luna", llm.baseUrl.contains("api.openai.com") {
+            llm.model = CoreBridge.defaultConfig().llm.model
+            save()
+        }
     }
 
     func save() {

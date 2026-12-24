@@ -1,5 +1,6 @@
 //! Local time without a date/time dependency.
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LocalTime {
     pub year: i32,
     pub month: u8,
@@ -57,5 +58,37 @@ impl LocalTime {
             off / 3600,
             (off % 3600) / 60
         )
+    }
+
+    /// Reads a date written by `pdf_date`.
+    pub fn from_pdf_date(s: &str) -> Option<LocalTime> {
+        let s = s.strip_prefix("D:")?;
+        let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<u8>().ok();
+        let sign = match s.get(14..15)? {
+            "+" => 1,
+            "-" => -1,
+            _ => return None,
+        };
+        Some(LocalTime {
+            year: s.get(..4)?.parse().ok()?,
+            month: n(4..6)?,
+            day: n(6..8)?,
+            hour: n(8..10)?,
+            minute: n(10..12)?,
+            second: n(12..14)?,
+            utc_offset_secs: sign * (n(15..17)? as i32 * 3600 + n(18..20)? as i32 * 60),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdf_date_round_trips() {
+        let t = local_now();
+        assert_eq!(LocalTime::from_pdf_date(&t.pdf_date()), Some(t));
+        assert_eq!(LocalTime::from_pdf_date("D:2026"), None);
     }
 }

@@ -16,6 +16,8 @@ pub enum Error {
     Ocr(String),
     Llm(String),
     Config(String),
+    /// Stored pages or an existing PDF could not be used.
+    Store(String),
     /// A command (stop, pair, new settings) ended the operation early.
     Interrupted,
 }
@@ -25,7 +27,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Io(e) => write!(f, "network error: {e}"),
+            Error::Io(e) => write!(f, "{e}"),
             Error::Protocol(m) => write!(f, "protocol error: {m}"),
             Error::NotFound => write!(f, "scanner not found (asleep or off?)"),
             Error::Scsi(m) => write!(f, "scanner error: {m}"),
@@ -34,6 +36,7 @@ impl fmt::Display for Error {
             Error::Ocr(m) => write!(f, "OCR failed: {m}"),
             Error::Llm(m) => write!(f, "title generation failed: {m}"),
             Error::Config(m) => write!(f, "config: {m}"),
+            Error::Store(m) => write!(f, "{m}"),
             Error::Interrupted => write!(f, "interrupted"),
         }
     }

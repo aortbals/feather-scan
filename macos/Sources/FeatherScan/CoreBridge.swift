@@ -36,6 +36,17 @@ final class CoreBridge {
         feather_pair(handle)
     }
 
+    /// `target` is a PDF's path or an attention item's id; ends in a `saved`/`save_failed` event.
+    func reprocess(_ target: String) {
+        guard let handle else { return }
+        target.withCString { feather_reprocess(handle, $0) }
+    }
+
+    func dismiss(_ id: String) {
+        guard let handle else { return }
+        id.withCString { feather_dismiss(handle, $0) }
+    }
+
     func stop() {
         guard let h = handle else { return }
         handle = nil
@@ -53,6 +64,20 @@ final class CoreBridge {
         defer { feather_free_string(p) }
         let data = Data(String(cString: p).utf8)
         return try! CoreConfig.decoder.decode(CoreConfig.self, from: data)
+    }
+
+    struct ModelList: Decodable {
+        var models: [String]?
+        var error: String?
+    }
+
+    /// The models an AI service offers. Blocking; call off the main thread.
+    static func models(_ llm: CoreConfig.LLM) -> ModelList {
+        let failed = ModelList(error: "The list of models couldn't be read")
+        guard let json = try? CoreConfig.encoder.encode(llm),
+              let p = String(decoding: json, as: UTF8.self).withCString({ feather_models($0) }) else { return failed }
+        defer { feather_free_string(p) }
+        return (try? JSONDecoder().decode(ModelList.self, from: Data(String(cString: p).utf8))) ?? failed
     }
 
     struct Found: Decodable, Identifiable {

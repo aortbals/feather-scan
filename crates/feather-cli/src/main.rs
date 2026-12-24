@@ -7,6 +7,7 @@ use std::time::Duration;
 use feather_core::config::Config;
 use feather_core::engine::{Engine, Event};
 use feather_core::pipeline::{self, ScannedImage};
+use feather_core::store::Store;
 
 const USAGE: &str = "\
 feather — Feather Scan command line
@@ -17,6 +18,9 @@ USAGE:
   feather scan [--ip IP] [--out DIR] connect, scan what's in the feeder, exit
   feather pdf [--out DIR] [--no-title] [--dpi N] IMAGE.jpg…
                                    build a searchable PDF from JPEGs (offline test)
+  feather reprocess FILE.pdf|ID…   redo text recognition and the title of a saved PDF
+                                   or a stored scan
+  feather problems                 list stored scans that have problems
   feather pair [--ip IP] [--dry-run]
                                    pair this computer with the scanner (no ScanSnap
                                    Home needed); --dry-run prints the new list only
@@ -53,6 +57,7 @@ fn save_identity(cfg: &Config) {
 }
 
 fn main() {
+    feather_core::helper::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
         println!("{USAGE}");
@@ -102,13 +107,45 @@ fn main() {
                 .collect();
             let t = std::time::Instant::now();
             let engine = feather_core::ocr::default_engine();
-            match pipeline::process(images, &cfg, engine) {
+            match pipeline::process(images, &cfg, engine, None) {
                 Ok(s) => {
                     println!("{}", serde_json::to_string_pretty(&s).unwrap());
                     eprintln!("took {:.1}s", t.elapsed().as_secs_f64());
                 }
-                Err(e) => fail(&e.to_string()),
+                Err(f) => fail(&f.error.to_string()),
             }
+        }
+        "reprocess" => {
+            use feather_core::reprocess::{self, Target};
+            if rest.is_empty() {
+                fail("give at least one PDF or scan ID");
+            }
+            if no_title {
+                cfg.llm.enabled = false;
+            }
+            let mut failed = false;
+            for t in &rest {
+                // A path as typed, or the ID of a stored scan.
+                let target = match std::fs::canonicalize(t) {
+                    Ok(p) => Target::Pdf(p),
+                    Err(_) => Target::parse(t),
+                };
+                let engine = feather_core::ocr::default_engine();
+                match reprocess::run(Store::default_location(), &target, cfg.clone(), engine) {
+                    Ok(s) => println!("{}", serde_json::to_string_pretty(&s).unwrap()),
+                    Err(e) => {
+                        eprintln!("error: {target}: {e}");
+                        failed = true;
+                    }
+                }
+            }
+            if failed {
+                std::process::exit(1);
+            }
+        }
+        "problems" => {
+            let items = Store::default_location().map(|s| s.attention());
+            println!("{}", serde_json::to_string_pretty(&items).unwrap());
         }
         "users" => {
             let ip = cfg.scanner_ip.unwrap_or_else(|| fail("give --ip"));
@@ -234,11 +271,17 @@ fn run(cfg: Config, once: bool) {
                 engine.scan_now();
             }
             Event::Processing { .. } => pending_jobs += 1,
-            Event::Saved { .. } => pending_jobs = pending_jobs.saturating_sub(1),
+            Event::Saved { .. } | Event::SaveFailed { .. } => {
+                pending_jobs = pending_jobs.saturating_sub(1)
+            }
             Event::Error { .. } if once && scanned && pending_jobs == 0 => break,
             _ => {}
         }
-        if once && scanned && pending_jobs == 0 && matches!(e, Event::Saved { .. }) {
+        if once
+            && scanned
+            && pending_jobs == 0
+            && matches!(e, Event::Saved { .. } | Event::SaveFailed { .. })
+        {
             break;
         }
     }

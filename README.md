@@ -33,6 +33,11 @@ a folder you choose. That's the whole job.
 - **Smart file names.** Optionally, an AI model names each scan, for example
   `2026-08-17 - Utility Bill.pdf`. It works with OpenAI or any
   OpenAI-compatible service. Without it, scans are named by date and time.
+- **Pages don't get lost.** Each sheet is stored on your Mac as it arrives,
+  before anything else happens to it. If a later step fails, the feather shows
+  a dot and the menu lists the scan under **Needs Attention**.
+- **Reprocess any scan.** Redo text recognition and the smart name for a saved
+  PDF, for example after an outage of the AI service.
 - **Uses the profile you tap.** Resolution, color and single- or double-sided
   come from the profile chosen on the scanner's touch panel.
 - **Stays out of the way.** The menu shows status, recent scans and the scans
@@ -68,6 +73,7 @@ supported.
    "Feather Scan@<this Mac>".
 5. **Optional: smart file names.** In **Settings → Smart Titles**, add an API
    key (OpenAI, or the address and key of another OpenAI-compatible service).
+   Then pick a model from the list, or choose **Custom…** to type its name.
 6. Put paper in the scanner and press **Scan**.
 
 Pairing adds this Mac to the scanner's list of computers and keeps everything
@@ -93,6 +99,10 @@ Prefer to update yourself? Turn off **Install updates automatically** in
   the AI service you chose, to get a title. With OpenAI, nothing is sent
   until you add a key.
 - Your API key is stored in the macOS Keychain.
+- The original page images are kept in
+  `~/Library/Application Support/Feather Scan/scans`, readable only by you.
+  They are removed 30 days after the PDF was saved without problems. Scans that
+  need attention are kept until you fix them or mark them as reviewed.
 - The update check asks GitHub for the latest release. There's no analytics or
   tracking.
 
@@ -105,6 +115,14 @@ Prefer to update yourself? Turn off **Install updates automatically** in
   scanner's screen.
 - **Can't find the scanner:** in **Settings → Scanner**, click **Find**, or
   type the scanner's IP address and click **Use**.
+- **A scan is under "Needs Attention":** its submenu says what went wrong.
+  **Reprocess** runs text recognition and naming again from the original pages.
+  It can't bring back pages that never reached the Mac. If the scan stopped
+  early, check the PDF against the paper, scan any missing pages again, then
+  choose **Mark as Reviewed**.
+- **An older PDF has no text or smart name:** choose **Reprocess Scans…** and
+  pick it. Page images stay exactly as they are, and a name you chose yourself
+  is kept. PDFs edited in another app are refused, so edits aren't lost.
 - **Logs** are in `~/Library/Logs/Feather Scan`. They're useful to attach to
   an [issue](https://github.com/aortbals/feather-scan/issues).
 
@@ -125,7 +143,8 @@ Prefer to update yourself? Turn off **Install updates automatically** in
 
 Quit Feather Scan from its menu, move it to the Trash, and delete
 `~/Library/Application Support/Feather Scan` if you also want to remove its
-settings.
+settings. That folder also holds the original pages of recent scans, so check
+**Needs Attention** first.
 
 ---
 

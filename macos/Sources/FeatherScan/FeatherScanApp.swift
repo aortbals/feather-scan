@@ -1,6 +1,15 @@
+import CFeather
 import SwiftUI
 
 @main
+enum Main {
+    static func main() {
+        // The core starts copies of this executable for text recognition; those exit here.
+        feather_init()
+        FeatherScanApp.main()
+    }
+}
+
 struct FeatherScanApp: App {
     @StateObject private var model = AppModel()
 
@@ -28,12 +37,41 @@ struct MenuContent: View {
         if let name = model.scannerName, model.isReady {
             Text(name).font(.caption)
         }
+        if !model.problems.isEmpty {
+            Divider()
+            Menu("⚠︎ Needs Attention (\(model.problems.count))") {
+                ForEach(model.problems) { p in
+                    Menu(p.title) {
+                        ForEach(Array(p.issues.enumerated()), id: \.offset) { _, issue in
+                            Text(issue)
+                        }
+                        if p.incomplete {
+                            Text("Scan any missing pages again, then mark this as reviewed")
+                        }
+                        Divider()
+                        if p.canReprocess {
+                            Button("Reprocess") { model.reprocess(p) }
+                        }
+                        if let path = p.path {
+                            Button("Open PDF") { model.open(path: path) }
+                        }
+                        Button("Show Original Pages in Finder") { model.showOriginals(p) }
+                        Divider()
+                        Button("Mark as Reviewed") { model.dismiss(p) }
+                    }
+                }
+            }
+        }
         Divider()
         Button("Scan Now") { model.scanNow() }
             .keyboardShortcut("s")
             .disabled(!model.isReady)
         Button("Open Scans Folder") { model.openOutputFolder() }
             .keyboardShortcut("o")
+        Button("Reprocess Scans…") {
+            // Let the menu close before the panel runs.
+            DispatchQueue.main.async { model.chooseAndReprocess() }
+        }
         if !model.recent.isEmpty {
             Menu("Recent Scans") {
                 ForEach(model.recent) { scan in

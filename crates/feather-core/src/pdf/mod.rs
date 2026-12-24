@@ -2,6 +2,9 @@
 //! straightened with a transform, plus an invisible OCR text layer.
 
 mod font;
+mod read;
+
+pub use read::{ReadPage, ReadPdf, read_pdf};
 
 use std::fmt::Write as _;
 
@@ -21,13 +24,13 @@ pub struct Metadata {
     pub created: String,
 }
 
-struct JpegInfo {
-    width: u32,
-    height: u32,
-    components: u8,
+pub struct JpegInfo {
+    pub width: u32,
+    pub height: u32,
+    pub components: u8,
 }
 
-fn jpeg_info(d: &[u8]) -> Option<JpegInfo> {
+pub fn jpeg_info(d: &[u8]) -> Option<JpegInfo> {
     let mut i = 2;
     while i + 9 < d.len() {
         if d[i] != 0xff {

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::config::Config;
 use crate::engine::{Engine, Event};
+use crate::reprocess::Target;
 
 pub type EventCallback = extern "C" fn(json: *const c_char, ctx: *mut c_void);
 
@@ -49,7 +50,44 @@ pub unsafe extern "C" fn feather_start(
             callback(s.as_ptr(), ctx.0);
         }
     });
-    Box::into_raw(Box::new(Engine::start(cfg, sink))) as *mut c_void
+    let engine = Engine::start(cfg, sink);
+    engine.recover();
+    Box::into_raw(Box::new(engine)) as *mut c_void
+}
+
+/// Call first in `main`. If this process was started as a text recognition
+/// helper, does that work and exits; otherwise returns at once.
+#[unsafe(no_mangle)]
+pub extern "C" fn feather_init() {
+    crate::helper::init();
+}
+
+/// Runs text recognition and naming again. `target` is the absolute path of a
+/// PDF, or the `id` of an item from an `attention` event. Ends with a `saved`
+/// or `save_failed` event.
+///
+/// # Safety
+/// `handle` must come from `feather_start`; `target` must be a valid C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn feather_reprocess(handle: *mut c_void, target: *const c_char) {
+    if let (Some(engine), Some(t)) = (unsafe { (handle as *const Engine).as_ref() }, unsafe {
+        str_arg(target)
+    }) {
+        engine.reprocess(Target::parse(t));
+    }
+}
+
+/// Takes an item off the `attention` list.
+///
+/// # Safety
+/// `handle` must come from `feather_start`; `id` must be a valid C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn feather_dismiss(handle: *mut c_void, id: *const c_char) {
+    if let (Some(engine), Some(id)) = (unsafe { (handle as *const Engine).as_ref() }, unsafe {
+        str_arg(id)
+    }) {
+        engine.dismiss(id);
+    }
 }
 
 /// Replaces the configuration. Returns false if the JSON is invalid.
@@ -117,6 +155,28 @@ pub unsafe extern "C" fn feather_discover(ip: *const c_char, timeout_ms: u32) ->
     let found = crate::proto::discovery::discover(target, Duration::from_millis(timeout_ms as u64))
         .unwrap_or_default();
     to_c(serde_json::to_string(&found).unwrap_or_else(|_| "[]".into()))
+}
+
+/// Asks an AI service which models it offers. Blocks for up to 20 seconds.
+/// `llm_json` is the `llm` part of the configuration. Returns `{"models": [...]}`
+/// or `{"error": "..."}`; free it with `feather_free_string`.
+///
+/// # Safety
+/// `llm_json` must be a valid C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn feather_models(llm_json: *const c_char) -> *mut c_char {
+    let result = (unsafe { str_arg(llm_json) })
+        .and_then(|s| serde_json::from_str(s).ok())
+        .ok_or_else(|| crate::Error::Llm("invalid settings".into()))
+        .and_then(|cfg| crate::title::models(&cfg));
+    to_c(
+        match result {
+            Ok(models) => serde_json::json!({ "models": models }),
+            Err(crate::Error::Llm(e)) => serde_json::json!({ "error": e }),
+            Err(e) => serde_json::json!({ "error": e.to_string() }),
+        }
+        .to_string(),
+    )
 }
 
 /// Default configuration as JSON; free it with `feather_free_string`.

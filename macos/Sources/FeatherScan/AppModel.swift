@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import ServiceManagement
+import UniformTypeIdentifiers
 import UserNotifications
 
 struct SavedScan: Identifiable, Codable, Equatable {
@@ -9,6 +10,51 @@ struct SavedScan: Identifiable, Codable, Equatable {
     var title: String
     var pages: Int
     var date = Date()
+}
+
+/// A document with a problem, from the core's `attention` event.
+struct ProblemScan: Identifiable, Equatable {
+    var id: String
+    var title: String
+    /// The PDF, if one was saved.
+    var path: String?
+    /// Folder with the original page images.
+    var originals: String
+    var issues: [String]
+    /// Pages may be missing because the scan itself stopped early.
+    var incomplete: Bool
+    /// Every problem is about missing pages, which processing again can't bring back.
+    private var onlyIncomplete: Bool
+
+    /// Whether processing the stored pages again could help.
+    var canReprocess: Bool {
+        guard onlyIncomplete, let path else { return true }
+        return !FileManager.default.fileExists(atPath: path)
+    }
+
+    init?(_ e: [String: Any]) {
+        guard let id = e["id"] as? String, let originals = e["originals"] as? String else { return nil }
+        self.id = id
+        self.originals = originals
+        title = e["title"] as? String ?? id
+        path = e["path"] as? String
+        issues = issueMessages(e["issues"])
+        incomplete = issueKinds(e["issues"]).contains("scan")
+        onlyIncomplete = isOnlyIncomplete(e["issues"])
+    }
+}
+
+private func issueKinds(_ v: Any?) -> [String] {
+    (v as? [[String: Any]] ?? []).compactMap { $0["kind"] as? String }
+}
+
+private func isOnlyIncomplete(_ v: Any?) -> Bool {
+    let kinds = issueKinds(v)
+    return !kinds.isEmpty && kinds.allSatisfy { $0 == "scan" }
+}
+
+private func issueMessages(_ v: Any?) -> [String] {
+    (v as? [[String: Any]] ?? []).compactMap { $0["message"] as? String }
 }
 
 @MainActor
@@ -22,6 +68,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var scannerName: String?
     @Published private(set) var activity: String?
     @Published private(set) var recent: [SavedScan] = []
+    @Published private(set) var problems: [ProblemScan] = []
     @Published var config: CoreConfig
 
     private var core: CoreBridge!
@@ -62,7 +109,7 @@ final class AppModel: ObservableObject {
         }
         // The label stays a static image; the shimmer is a Core Animation effect on
         // the status item's button, so it costs almost nothing while it runs.
-        let still = FeatherIcon.still(dimmed: state != .ready && !isWorking)
+        let still = FeatherIcon.still(dimmed: state != .ready && !isWorking, warning: !problems.isEmpty)
         if still !== menuBarIcon { menuBarIcon = still }
         if isWorking { MenuBarShimmer.start() } else { MenuBarShimmer.stop() }
     }
@@ -94,6 +141,31 @@ final class AppModel: ObservableObject {
         let url = URL(fileURLWithPath: config.outputDir)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         NSWorkspace.shared.open(url)
+    }
+
+    func reprocess(_ problem: ProblemScan) { core.reprocess(problem.id) }
+
+    func dismiss(_ problem: ProblemScan) { core.dismiss(problem.id) }
+
+    /// Asks for saved PDFs and runs text recognition and naming on them again.
+    func chooseAndReprocess() {
+        let panel = NSOpenPanel()
+        panel.message = "Choose scans to redo text recognition and smart titles for."
+        panel.prompt = "Reprocess"
+        panel.allowedContentTypes = [.pdf]
+        panel.allowsMultipleSelection = true
+        panel.directoryURL = URL(fileURLWithPath: config.outputDir)
+        NSApp.activate()
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls { core.reprocess(url.path) }
+    }
+
+    func showOriginals(_ problem: ProblemScan) {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: problem.originals)])
+    }
+
+    func open(path: String) {
+        NSWorkspace.shared.open(URL(fileURLWithPath: path))
     }
 
     func open(_ scan: SavedScan) {
@@ -135,6 +207,7 @@ final class AppModel: ObservableObject {
             activity = nil
             let scan = SavedScan(path: e["path"] as? String ?? "", title: e["title"] as? String ?? "Scan",
                                  pages: e["pages"] as? Int ?? 0)
+            if let old = e["replaced"] as? String { recent.removeAll { $0.path == old } }
             recent.insert(scan, at: 0)
             recent = Array(recent.prefix(8))
             if let data = try? JSONEncoder().encode(recent) { UserDefaults.standard.set(data, forKey: "recent") }
@@ -142,8 +215,25 @@ final class AppModel: ObservableObject {
                 NSLog("Feather Scan: saved \(scan.pages) pages; scan \(e["scan_ms"] ?? "?") ms, timings \(t)")
             }
             var body = "\(scan.pages) page\(scan.pages == 1 ? "" : "s")"
-            if let err = e["title_error"] as? String { body += " · no smart title (\(err))" }
+            let issues = issueMessages(e["issues"])
+            if !issues.isEmpty {
+                // Reprocessing an incomplete scan can't add its missing pages; the
+                // user was told when it was first saved, and the menu still lists it.
+                if e["replaced"] is String, isOnlyIncomplete(e["issues"]) {
+                    body = "Reprocessed \(body)"
+                } else {
+                    body = "Needs attention: " + issues.joined(separator: " · ")
+                }
+                appLog("saved with problems: \(scan.path): \(issues.joined(separator: " · "))")
+            }
             notifier.post(title: scan.title, body: body, path: scan.path)
+        case "attention":
+            problems = (e["items"] as? [[String: Any]] ?? []).compactMap(ProblemScan.init)
+        case "save_failed":
+            activity = nil
+            let message = e["message"] as? String ?? "A document couldn't be saved"
+            appLog("save failed: \(message)")
+            notifier.post(title: "Scan needs attention", body: message, path: nil)
         case "paired":
             isPairing = false
             notifier.post(title: "Paired with the scanner", body: e["message"] as? String ?? "", path: nil)
