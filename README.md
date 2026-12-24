@@ -14,7 +14,7 @@ a folder you choose. That's the whole job.
 
 | | ScanSnap Home | Feather Scan |
 |---|---|---|
-| App size | 529 MB | 3.8 MB |
+| App size | 529 MB | 4.2 MB |
 | Memory while idle | several helper processes | ~20–26 MB, one process |
 | CPU while idle | — | ~0% |
 
